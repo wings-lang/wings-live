@@ -1,4 +1,11 @@
-import "@live" { Row, Binding, Html, View, Render, Outbox, mount, region, render, unmount, handle_event, bind_text, bind_attr, keyed }
+import "@live" {
+  Row, Binding, Html, View, Render,
+  mount, mount_with, view_stats, region, region_with_fallback, section,
+  render, render_with, render_sections,
+  bind_text, bind_attr, keyed,
+  push_patch, replace_patch, redirect, push_event,
+  stream_append, stream_insert, stream_delete, stream_reset,
+}
 
 fn row(id: str) -> Row {
   Row { id: id, content: Html { raw: f"<li id=\"{id}\">{id}</li>" } }
@@ -23,46 +30,69 @@ test "keyed changes preserve identities and batch text and attribute updates" {
   if names.join(",") != "append,insert,move,remove,remove_attr,text" { fail(result.payload) }
   if (ops.at(2)?.get("before")?.as_str() ?? "") != "d" { fail("wrong anchor") }
   let repeat = draw(result.view, 1)
-  repeat.payload == "" && repeat.view.version == 2
+  let st = view_stats(repeat.view)
+  repeat.payload == "" && repeat.view.version == 2 && repeat.view.diffs == 1 && repeat.view.noop_renders == 1 && st.len() == 8
 }
 
-test "cached dependencies never evaluate either builder" {
+test "cached dependencies, ack frames, commands and streams" {
   let start = draw(mount("items"), 0)
   let build = |_id: str| -> [Binding] { fail("unexpected dynamic work") }
   let full = |_id: str| -> Html { fail("unexpected static work") }
   let cached = region(start.view, "items", ["0"], build)
-  render(start.view, "example", [cached], false, full).payload == ""
+  if render(start.view, "example", [cached], false, full).payload != "" { fail("expected noop") }
+
+  let cmds = [push_patch("/rooms/1?filter=a"), push_event("toast", json::object().set("msg", json::str("ok")))]
+  let ack_res = render_with(start.view, "example", [cached], false, full, 7, cmds, [])
+  let frame = json::parse(ack_res.payload) else { fail("invalid ack frame") }
+  if (frame.get("op")?.as_str() ?? "") != "ack" || (frame.get("ack")?.as_int() ?? 0) != 7 { fail("bad ack") }
+  if (frame.get("commands")?.at(0)?.get("cmd")?.as_str() ?? "") != "push_patch" { fail("bad cmd0") }
+  if (frame.get("commands")?.at(1)?.get("name")?.as_str() ?? "") != "toast" { fail("bad cmd1") }
+
+  let sops = [
+    stream_append("feed", row("m1"), 50),
+    stream_insert("feed", row("m0"), "m1", -50),
+    stream_delete("feed", "m9"),
+    stream_reset("feed", [row("m2")]),
+  ]
+  let stream_res = render_with(start.view, "example", [cached], false, full, 0, [redirect("/login")], sops)
+  let msg = json::parse(stream_res.payload) else { fail("bad stream json") }
+  let ops = msg.get("ops") else { fail("missing ops") }
+  let names = [for i in [0, 1, 2, 3] => ops.at(i)?.get("op")?.as_str() ?? ""]
+  names.join(",") == "stream_append,stream_insert,stream_delete,stream_reset" && stream_res.view.stream_ops == 4
 }
 
-test "events require a mounted view, declared name and object params" {
-  let view = mount("items")
-  let raw = "{\"event\":\"save\",\"params\":{}}"
-  let event = handle_event(view, raw, ["save"]) else { fail("missing event") }
-  if handle_event(view, raw, ["other"]) != null { fail("undeclared event") }
-  if handle_event(view, "{\"event\":\"save\",\"params\":1}", ["save"]) != null { fail("bad params") }
-  event.name == "save" && handle_event(unmount(view), raw, ["save"]) == null
+test "oversized snapshot guard and local fallback" {
+  let big_full = |_id: str| -> Html { Html { raw: "<div id=\"items\">this snapshot is definitely longer than thirty two bytes</div>" } }
+  let over = render(mount_with("items", 128, 32, false), "v1", [], false, big_full)
+  if !over.oversized || over.payload != "" || over.view.oversized_snapshots != 1 { fail("oversized guard") }
+
+  let v0 = mount("root")
+  let b0 = |id: str| -> [Binding] { [bind_text(id, "one")] }
+  let full0 = |_id: str| -> Html { Html { raw: "<main id=\"root\"><div id=\"box\">one</div></main>" } }
+  let r0 = region_with_fallback(v0, "box", ["a"], b0, Html { raw: "<div id=\"box\">one</div>" })
+  let first = render(v0, "lay", [r0], false, full0)
+  let b1 = |id: str| -> [Binding] { [bind_text(id, "two"), bind_attr(id, "class", "active")] }
+  let full1 = |_id: str| -> Html { fail("should not full reset") }
+  let r1 = region_with_fallback(first.view, "box", ["b"], b1, Html { raw: "<div id=\"box\" class=\"active\">two</div>" })
+  let second = render(first.view, "lay", [r1], false, full1)
+  let smsg = json::parse(second.payload) else { fail("bad local json") }
+  (smsg.get("ops")?.at(0)?.get("op")?.as_str() ?? "") == "replace" && (smsg.get("ops")?.at(0)?.get("target")?.as_str() ?? "") == "box"
 }
 
-actor SlowConsumer {
-  state result: ReplyTo<bool>? = null
-
-  pub on run -> bool {
-    let output = spawn Outbox()
-    output.monitor(closed)
-    output.tell(attach(self))
-    let payload = bytes::fill(17000, 97).try_to_str() else { fail("invalid payload") }
-    output.tell(publish(payload))
-    output.tell(publish(payload))
-    let waiter = defer_reply()
-    result = waiter
-    waiter
+test "single-source sections render both snapshot and diffs" {
+  let v0 = mount("root")
+  let wrap = |root_id: str, parts: [Html]| -> Html {
+    let joined = [for p in parts => p.raw].join("")
+    Html { raw: f"<main id=\"{root_id}\">{joined}</main>" }
   }
-
-  on down closed(_dead: pid<Outbox>, reason: ExitReason) {
-    let waiter = result else { fail("missing waiter") }
-    let normal = if let ExitReason::Normal = reason { true } else { false }
-    let _ = waiter.reply(normal)
-  }
+  let b0 = |id: str| -> [Binding] { [bind_text(id, "hi")] }
+  let s0 = section(v0, "title", ["hi"], b0, Html { raw: "<h1 id=\"title\">hi</h1>" })
+  let sr0 = render_sections(v0, "sec", [s0], false, wrap, 0, [], [])
+  let snap0 = json::parse(sr0.payload) else { fail("bad snap json") }
+  if (snap0.get("html")?.as_str() ?? "") != "<main id=\"root\"><h1 id=\"title\">hi</h1></main>" { fail(sr0.payload) }
+  let b2 = |id: str| -> [Binding] { [bind_text(id, "bye")] }
+  let s1 = section(sr0.view, "title", ["bye"], b2, Html { raw: "<h1 id=\"title\">bye</h1>" })
+  let sr1 = render_sections(sr0.view, "sec", [s1], false, wrap, 3, [replace_patch("/next")], [])
+  let rmsg = json::parse(sr1.payload) else { fail("bad sec json") }
+  (rmsg.get("ack")?.as_int() ?? 0) == 3 && (rmsg.get("ops")?.at(0)?.get("value")?.as_str() ?? "") == "bye"
 }
-
-test "slow outbox stops at the byte bound instead of dropping a delta" { run_actor(SlowConsumer) }

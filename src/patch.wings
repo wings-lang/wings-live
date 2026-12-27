@@ -33,12 +33,77 @@ pub fn operation(kind: str, target: str) -> json {
   json::object().set("op", json::str(kind)).set("target", json::str(target))
 }
 
+pub fn push_patch(url: str) -> json {
+  json::object().set("cmd", json::str("push_patch")).set("url", json::str(url))
+}
+
+pub fn replace_patch(url: str) -> json {
+  json::object().set("cmd", json::str("replace_patch")).set("url", json::str(url))
+}
+
+pub fn redirect(url: str) -> json {
+  json::object().set("cmd", json::str("redirect")).set("url", json::str(url))
+}
+
+pub fn push_event(name: str, detail: json) -> json {
+  json::object().set("cmd", json::str("push_event")).set("name", json::str(name)).set("detail", detail)
+}
+
+pub fn stream_append(target: str, row: Row, limit: int) -> json {
+  var op = operation("stream_append", target).set("id", json::str(row.id)).set("html", json::str(row.content.raw))
+  if limit != 0 { op = op.set("limit", json::int(limit)) }
+  op
+}
+
+pub fn stream_insert(target: str, row: Row, before: str, limit: int) -> json {
+  var op = operation("stream_insert", target).set("id", json::str(row.id)).set("html", json::str(row.content.raw))
+  if before != "" { op = op.set("before", json::str(before)) }
+  if limit != 0 { op = op.set("limit", json::int(limit)) }
+  op
+}
+
+pub fn stream_delete(target: str, id: str) -> json {
+  operation("stream_delete", target).set("id", json::str(id))
+}
+
+pub fn stream_reset(target: str, rows: [Row]) -> json {
+  var parts: [str] = []
+  for row in rows {
+    if row.id == "" { fail("stream rows require nonempty IDs") }
+    parts = [row.content.raw, ..parts]
+  }
+  var ordered: [str] = []
+  for part in parts { ordered = [part, ..ordered] }
+  operation("stream_reset", target).set("html", json::str(ordered.join("")))
+}
+
 pub fn batch(version: int, reversed: [json]) -> str {
+  batch_with(version, reversed, 0, [])
+}
+
+pub fn batch_with(version: int, reversed: [json], ack_ref: int, commands: [json]) -> str {
   var ordered: [json] = []
   for item in reversed { ordered = [item, ..ordered] }
-  json::object().set("version", json::int(version)).set("ops", json::array(ordered)).render()
+  var frame = json::object().set("version", json::int(version)).set("ops", json::array(ordered))
+  if ack_ref > 0 { frame = frame.set("ack", json::int(ack_ref)) }
+  if !commands.is_empty() { frame = frame.set("commands", json::array(commands)) }
+  frame.render()
 }
 
 pub fn snapshot(target: str, version: int, content: Html) -> str {
-  operation("reset", target).set("version", json::int(version)).set("html", json::str(content.raw)).render()
+  snapshot_with(target, version, content, 0, [])
+}
+
+pub fn snapshot_with(target: str, version: int, content: Html, ack_ref: int, commands: [json]) -> str {
+  var frame = operation("reset", target).set("version", json::int(version)).set("html", json::str(content.raw))
+  if ack_ref > 0 { frame = frame.set("ack", json::int(ack_ref)) }
+  if !commands.is_empty() { frame = frame.set("commands", json::array(commands)) }
+  frame.render()
+}
+
+pub fn ack_frame(ack_ref: int, commands: [json]) -> str {
+  var frame = json::object().set("op", json::str("ack"))
+  if ack_ref > 0 { frame = frame.set("ack", json::int(ack_ref)) }
+  if !commands.is_empty() { frame = frame.set("commands", json::array(commands)) }
+  frame.render()
 }

@@ -11,16 +11,17 @@ try {
   const first = await context.newPage()
   const second = await context.newPage()
   const errors: Error[] = []
-  let navigations = 0
   const events = new Set<string>()
   for (const page of [first, second]) {
     page.on("pageerror", error => errors.push(error))
-    page.on("framenavigated", () => navigations++)
     page.on("websocket", socket => socket.on("framesent", frame => {
-      events.add(JSON.parse(String(frame.payload)).event)
+      const parsed = JSON.parse(String(frame.payload))
+      if (parsed.event) events.add(parsed.event)
     }))
     await page.goto(new URL("/rooms/1?mode=live", base).href)
     await page.locator("#clear-filter").waitFor()
+    await page.evaluate(() => { (window as any).__liveDocToken = "alive" })
+    assert.equal(await page.evaluate(() => document.body.getAttribute("data-w-state")), "connected")
   }
   const draft = first.locator("input[name=display_name]")
   await draft.fill("local draft")
@@ -37,13 +38,16 @@ try {
   await filter.fill("Bob")
   await filter.blur()
   await first.locator("#member-1").waitFor({ state: "detached" })
+  assert.equal(new URL(first.url()).searchParams.get("filter"), "Bob")
   await second.locator("#member-1").waitFor()
   await first.locator("#clear-filter").click()
   await first.locator("#member-1").waitFor()
+  assert.equal(new URL(first.url()).searchParams.get("filter"), null)
   await second.locator("#leave-form button").click()
   await first.locator("#member-1").waitFor({ state: "detached" })
   assert.equal(await bob.evaluate(node => node.isConnected), true)
-  assert.equal(navigations, 2)
+  assert.equal(await first.evaluate(() => (window as any).__liveDocToken), "alive")
+  assert.equal(await second.evaluate(() => (window as any).__liveDocToken), "alive")
   assert.deepEqual(events, new Set(["join", "leave", "set_filter", "clear_filter"]))
   await second.close()
   await first.locator("#join-form button").click()

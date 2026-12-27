@@ -1,18 +1,43 @@
-pub import "./patch" { Row, Binding, Html, bind_text, bind_attr, component, keyed }
-pub import "./render" { View, Render, Region, mount, unmount, region, render }
-pub import "./connection" { Incoming, receive, Outbox }
+pub import "./patch" {
+  Row, Binding, Html,
+  bind_text, bind_attr, component, keyed,
+  push_patch, replace_patch, redirect, push_event,
+  stream_append, stream_insert, stream_delete, stream_reset,
+  ack_frame,
+}
+pub import "./render" {
+  View, Render, Region,
+  DEFAULT_MAX_OPS, DEFAULT_MAX_SNAPSHOT_BYTES,
+  mount, mount_with, unmount, view_stats,
+  region, region_with_fallback, section,
+  render, render_with, render_sections,
+}
+pub import "./connection" {
+  Incoming, Outbox,
+  DEFAULT_MAX_READ_BUF, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_FRAMES,
+  DEFAULT_OUTBOX_MAX_FRAMES, DEFAULT_OUTBOX_MAX_BYTES,
+  receive, receive_with, ping_frame,
+}
 
 pub struct LiveEvent {
   name: str,
   params: json,
+  ack_ref: int,
 }
 
 pub fn handle_event(view: View, raw: str, allowed: [str]) -> LiveEvent? {
-  if !view.active || raw.byte_len() > 4096 { return null }
+  handle_event_with(view, raw, allowed, DEFAULT_MAX_EVENT_BYTES)
+}
+
+pub fn handle_event_with(view: View, raw: str, allowed: [str], max_bytes: int) -> LiveEvent? {
+  let limit = if max_bytes <= 0 { DEFAULT_MAX_EVENT_BYTES } else { max_bytes }
+  if !view.active || raw.byte_len() > limit { return null }
   let message = json::parse(raw) else { return null }
   let name = message.get("event")?.as_str() else { return null }
   if name != "reset" && !allowed.any(|item| item == name) { return null }
   let params = message.get("params") ?? json::object()
   if params.kind() != 6 { return null }
-  LiveEvent { name: name, params: params }
+  let ack_ref = if let r = message.get("ref") { r.as_int() ?? 0 } else { 0 }
+  if ack_ref < 0 { return null }
+  LiveEvent { name: name, params: params, ack_ref: ack_ref }
 }

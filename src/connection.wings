@@ -1,27 +1,58 @@
-import "@web/ws" { DecodeResult, decode_client_frame, encode_close, encode_pong }
+import "@web/ws" { DecodeResult, decode_client_frame_raw, encode_close, encode_ping, encode_pong, encode_text }
+
+pub const DEFAULT_MAX_READ_BUF = 16384
+pub const DEFAULT_MAX_EVENT_BYTES = 4096
+pub const DEFAULT_MAX_FRAMES = 64
+pub const DEFAULT_OUTBOX_MAX_FRAMES = 16
+pub const DEFAULT_OUTBOX_MAX_BYTES = 32760
 
 pub struct Incoming {
   rest: bytes,
+  frag_buf: bytes,
+  frag_active: bool,
   events: [str],
   reply: bytes,
   closing: bool,
+  got_pong: bool,
 }
 
+pub fn ping_frame() -> bytes => encode_ping(b"hb")
+
 pub fn receive(previous: bytes, chunk: bytes) -> Incoming? {
-  if previous.len() + chunk.len() > 16384 { return null }
-  let buf = previous + chunk
+  receive_with(previous, b"", false, chunk, DEFAULT_MAX_READ_BUF, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_FRAMES)
+}
+
+pub fn receive_with(
+  previous_rest: bytes,
+  previous_frag: bytes,
+  previous_frag_active: bool,
+  chunk: bytes,
+  max_read_buf: int,
+  max_event_bytes: int,
+  max_frames_limit: int,
+) -> Incoming? {
+  let max_read = if max_read_buf <= 0 { DEFAULT_MAX_READ_BUF } else { max_read_buf }
+  let max_event = if max_event_bytes <= 0 { DEFAULT_MAX_EVENT_BYTES } else { max_event_bytes }
+  let max_frames = if max_frames_limit <= 0 { DEFAULT_MAX_FRAMES } else { max_frames_limit }
+  if previous_rest.len() + chunk.len() > max_read { return null }
+  let buf = previous_rest + chunk
   var offset = 0
   var closing = false
+  var got_pong = false
   var reply = b""
   var reversed: [str] = []
   var frames = 0
+  var frag_buf = previous_frag
+  var frag_active = previous_frag_active
   while offset < buf.len() {
-    if frames >= 64 { return null }
+    if frames >= max_frames { return null }
     frames += 1
-    match decode_client_frame(buf, offset) {
+    match decode_client_frame_raw(buf, offset, max_event) {
       DecodeResult::Incomplete => { break }
       DecodeResult::ProtocolError => { return null }
-      DecodeResult::Frame(opcode, payload, next_offset) => {
+      DecodeResult::Frame(tagged, payload, next_offset) => {
+        let fin = (tagged & 128) != 0
+        let opcode = tagged & 15
         offset = next_offset
         if opcode == 8 {
           reply = reply + encode_close()
@@ -29,40 +60,101 @@ pub fn receive(previous: bytes, chunk: bytes) -> Incoming? {
           break
         } else if opcode == 9 {
           reply = reply + encode_pong(payload)
+        } else if opcode == 10 {
+          got_pong = true
         } else if opcode == 1 {
-          if payload.len() > 4096 { return null }
-          let event = payload.try_to_str() else { return null }
-          reversed = [event, ..reversed]
-        } else if opcode != 10 { return null }
+          if frag_active { return null }
+          if fin {
+            if payload.len() > max_event { return null }
+            let event = payload.try_to_str() else { return null }
+            if event == "{\"op\":\"ping\"}" {
+              reply = reply + encode_text("{\"op\":\"pong\"}")
+            } else if event == "{\"op\":\"pong\"}" {
+              got_pong = true
+            } else {
+              reversed = [event, ..reversed]
+            }
+          } else {
+            if payload.len() > max_event { return null }
+            frag_buf = payload
+            frag_active = true
+          }
+        } else if opcode == 0 {
+          if !frag_active { return null }
+          if frag_buf.len() + payload.len() > max_event { return null }
+          frag_buf = frag_buf + payload
+          if fin {
+            let event = frag_buf.try_to_str() else { return null }
+            frag_buf = b""
+            frag_active = false
+            if event == "{\"op\":\"ping\"}" {
+              reply = reply + encode_text("{\"op\":\"pong\"}")
+            } else if event == "{\"op\":\"pong\"}" {
+              got_pong = true
+            } else {
+              reversed = [event, ..reversed]
+            }
+          }
+        } else {
+          return null
+        }
       }
     }
   }
   var events: [str] = []
   for event in reversed { events = [event, ..events] }
   let rest = if closing || offset == buf.len() { b"" } else { buf[offset..] }
-  Incoming { rest: rest, events: events, reply: reply, closing: closing }
+  Incoming {
+    rest: rest,
+    frag_buf: if closing { b"" } else { frag_buf },
+    frag_active: if closing { false } else { frag_active },
+    events: events,
+    reply: reply,
+    closing: closing,
+    got_pong: got_pong,
+  }
 }
 
 pub actor Outbox {
   state queue: [str] = []
   state byte_count = 0
+  state max_frames = DEFAULT_OUTBOX_MAX_FRAMES
+  state max_bytes = DEFAULT_OUTBOX_MAX_BYTES
+  state published_frames = 0
+  state published_bytes = 0
+  state delivered_frames = 0
   state waiting: ReplyTo<str>? = null
 
   pub on attach(owner: pid) { owner.monitor(on_owner_down) }
   on down on_owner_down(_owner: pid, _reason: ExitReason) { self.stop() }
 
+  pub on configure(frames_limit: int, bytes_limit: int) {
+    if frames_limit > 0 { max_frames = frames_limit }
+    if bytes_limit > 0 { max_bytes = bytes_limit }
+  }
+
+  pub on stats -> [int] {
+    [queue.len(), byte_count, published_frames, published_bytes, delivered_frames]
+  }
+
   pub on publish(payload: str) {
     if payload == "" { return }
-    if payload.byte_len() + byte_count > 32760 || queue.len() >= 16 {
+    let size = payload.byte_len()
+    if size + byte_count > max_bytes || queue.len() >= max_frames {
       self.stop()
       return
     }
+    published_frames += 1
+    published_bytes += size
     if let waiter = waiting {
       waiting = null
-      if waiter.reply(payload) { return }
+      if waiter.reply(payload) {
+        delivered_frames += 1
+        return
+      }
     }
     queue = [payload, ..queue]
-    byte_count += payload.byte_len()
+    byte_count += size
   }
 
   pub on next_patch -> str {
@@ -73,6 +165,7 @@ pub actor Outbox {
         queue = []
         for item in rest { queue = [item, ..queue] }
         byte_count -= first.byte_len()
+        delivered_frames += 1
         return first
       }
       [] => {}
