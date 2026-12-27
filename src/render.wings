@@ -1,0 +1,104 @@
+pub import "./patch" { Html, Row, Binding }
+import "./patch" { operation, snapshot, batch }
+import "./keyed" { diff_rows, check_rows }
+
+pub struct Region {
+  id: str,
+  dependencies: [str],
+  bindings: [Binding],
+}
+
+pub struct View {
+  target: str,
+  layout: str,
+  version: int,
+  regions: map<str, Region>,
+  active: bool,
+}
+
+pub struct Render {
+  view: View,
+  payload: str,
+}
+
+pub fn mount(target: str) -> View {
+  View { target: target, layout: "", version: 0, regions: #{}, active: true }
+}
+
+pub fn unmount(view: View) -> View {
+  View { active: false, regions: #{}, ..view }
+}
+
+fn same_inputs(previous: [str], current: [str]) -> bool {
+  var tail = previous
+  for value in current {
+    match tail {
+      [head, ..rest] => {
+        if head != value { return false }
+        tail = rest
+      }
+      [] => { return false }
+    }
+  }
+  tail.is_empty()
+}
+
+pub fn region(view: View, id: str, dependencies: [str], build: fn(str) -> [Binding]) -> Region {
+  if let old = view.regions.get(id) {
+    if same_inputs(old.dependencies, dependencies) { return old }
+  }
+  let bindings = build(id)
+  for binding in bindings {
+    if binding.kind == "list" { check_rows(binding.rows) }
+  }
+  Region { id: id, dependencies: dependencies, bindings: bindings }
+}
+
+fn diff_binding(old: Binding, current: Binding, ops: [json]) -> [json] {
+  if current.kind == "list" { return diff_rows(current.target, old.rows, current.rows, ops) }
+  let value = current.value ?? ""
+  if (old.value == null) == (current.value == null) && (old.value ?? "") == value { return ops }
+  let op = operation(current.kind, current.target)
+  if current.kind == "replace" { return [op.set("html", json::str(value)), ..ops] }
+  if current.kind == "attr" {
+    if current.value == null {
+      return [operation("remove_attr", current.target).set("name", json::str(current.name)), ..ops]
+    }
+    return [op.set("name", json::str(current.name)).set("value", json::str(value)), ..ops]
+  }
+  [op.set("value", json::str(value)), ..ops]
+}
+
+pub fn render(view: View, layout: str, regions: [Region], force: bool, full: fn(str) -> Html) -> Render {
+  if !view.active { return Render { view: view, payload: "" } }
+  var reset = force || view.version == 0 || view.layout != layout || view.regions.len() != regions.len()
+  var updated: map<str, Region> = #{}
+  var ops: [json] = []
+  for next in regions {
+    if updated.contains(next.id) { fail("duplicate live region") }
+    updated = updated.set(next.id, next)
+    if reset { continue }
+    let prior = view.regions.get(next.id) else { reset = true; continue }
+    if same_inputs(prior.dependencies, next.dependencies) { continue }
+    var tail = prior.bindings
+    for binding in next.bindings {
+      match tail {
+        [old, ..rest] => {
+          if old.kind != binding.kind || old.name != binding.name || old.target != binding.target {
+            reset = true
+            break
+          }
+          ops = diff_binding(old, binding, ops)
+          tail = rest
+        }
+        [] => { reset = true; break }
+      }
+    }
+    if !tail.is_empty() { reset = true }
+  }
+  let cached = View { regions: updated, layout: layout, ..view }
+  if !reset && ops.is_empty() { return Render { view: cached, payload: "" } }
+  let version = view.version + 1
+  let payload = if reset || ops.len() > 128 { snapshot(view.target, version, full(view.target)) } else { batch(version, ops) }
+  Render { view: View { version: version, ..cached }, payload: payload }
+}

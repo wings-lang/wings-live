@@ -1,0 +1,44 @@
+pub import "@web/html" { Html }
+
+pub struct Row {
+  id: str,
+  content: Html,
+}
+
+pub struct Binding {
+  target: str,
+  kind: str,
+  name: str,
+  value: str?,
+  rows: [Row],
+}
+
+pub fn bind_text(target: str, value: str) -> Binding {
+  Binding { target: target, kind: "text", name: "", value: value, rows: [] }
+}
+
+pub fn bind_attr(target: str, name: str, value: str?) -> Binding {
+  Binding { target: target, kind: "attr", name: name, value: value, rows: [] }
+}
+
+pub fn component(target: str, content: Html) -> Binding {
+  Binding { target: target, kind: "replace", name: "", value: content.raw, rows: [] }
+}
+
+pub fn keyed(target: str, rows: [Row]) -> Binding {
+  Binding { target: target, kind: "list", name: "", value: null, rows: rows }
+}
+
+pub fn operation(kind: str, target: str) -> json {
+  json::object().set("op", json::str(kind)).set("target", json::str(target))
+}
+
+pub fn batch(version: int, reversed: [json]) -> str {
+  var ordered: [json] = []
+  for item in reversed { ordered = [item, ..ordered] }
+  json::object().set("version", json::int(version)).set("ops", json::array(ordered)).render()
+}
+
+pub fn snapshot(target: str, version: int, content: Html) -> str {
+  operation("reset", target).set("version", json::int(version)).set("html", json::str(content.raw)).render()
+}

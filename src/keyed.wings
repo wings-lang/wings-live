@@ -1,0 +1,46 @@
+import "./patch" { Row, operation }
+
+pub fn check_rows(rows: [Row]) {
+  var seen: map<str, bool> = #{}
+  for row in rows {
+    if row.id == "" || seen.contains(row.id) { fail("live rows require unique nonempty IDs") }
+    seen = seen.set(row.id, true)
+  }
+}
+
+pub fn diff_rows(target: str, old_rows: [Row], rows: [Row], reversed: [json]) -> [json] {
+  var ops = reversed
+  var indices: map<str, int> = #{}
+  var content: map<str, str> = #{}
+  var remaining = 0
+  for row in old_rows {
+    indices = indices.set(row.id, remaining)
+    content = content.set(row.id, row.content.raw)
+    remaining += 1
+  }
+  var backwards: [Row] = []
+  for row in rows { backwards = [row, ..backwards] }
+  var anchor = ""
+  for row in backwards {
+    if let position = indices.get(row.id) {
+      if (content.get(row.id) ?? "") != row.content.raw {
+        let change = operation("replace", row.id).set("html", json::str(row.content.raw))
+        ops = [change, ..ops]
+      }
+      if position >= remaining {
+        let move_op = operation("move", row.id).set("parent", json::str(target)).set("before", json::str(anchor))
+        ops = [move_op, ..ops]
+      } else {
+        remaining = position
+      }
+      indices = indices.remove(row.id)
+    } else {
+      let kind = if anchor == "" { "append" } else { "insert" }
+      let add = operation(kind, target).set("html", json::str(row.content.raw)).set("before", json::str(anchor))
+      ops = [add, ..ops]
+    }
+    anchor = row.id
+  }
+  for id in indices.keys() { ops = [operation("remove", id), ..ops] }
+  ops
+}

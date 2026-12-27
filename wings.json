@@ -1,0 +1,10 @@
+{
+  "name": "wings-live",
+  "version": "0.0.1",
+  "kind": "lib",
+  "wings": "0.0.6",
+  "entry": "src/lib.wings",
+  "dependencies": {
+    "web": { "path": "../wings-web" }
+  }
+}

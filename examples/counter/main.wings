@@ -1,0 +1,26 @@
+import "@live" { Html, Binding, View, Render, bind_text, bind_attr, region, mount, handle_event, render }
+
+fn counter(view: View, count: int, force: bool) -> Render {
+  let build = |_id: str| capture(count: int) -> [Binding] {
+    [bind_text("value", count.to_str()), bind_attr("minus", "disabled", if count == 0 { "" } else { null })]
+  }
+  let full = |_id: str| capture(count: int) -> Html {
+    let disabled = if count == 0 { " disabled" } else { "" }
+    Html { raw: f"<div id=\"counter\"><button id=\"minus\" w-click=\"dec\"{disabled}>-</button><output id=\"value\">{count}</output><button w-click=\"inc\">+</button></div>" }
+  }
+  render(view, "counter", [region(view, "buttons", [count.to_str()], build)], force, full)
+}
+
+actor Counter {
+  state count = 0
+  state view: View = mount("counter")
+
+  pub on event(raw: str) -> str {
+    let event = handle_event(view, raw, ["inc", "dec"]) else { return "" }
+    if event.name == "inc" { count += 1 }
+    if event.name == "dec" && count > 0 { count -= 1 }
+    let result = counter(view, count, event.name == "reset")
+    view = result.view
+    result.payload
+  }
+}

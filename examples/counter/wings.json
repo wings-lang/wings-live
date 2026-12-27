@@ -1,0 +1,9 @@
+{
+  "name": "live-counter",
+  "kind": "app",
+  "wings": "0.0.6",
+  "entry": "main.wings",
+  "start": "Counter",
+  "dependencies": { "live": { "path": "../.." } },
+  "rpc": ["event"]
+}

@@ -1,0 +1,84 @@
+import "@web/ws" { DecodeResult, decode_client_frame, encode_close, encode_pong }
+
+pub struct Incoming {
+  rest: bytes,
+  events: [str],
+  reply: bytes,
+  closing: bool,
+}
+
+pub fn receive(previous: bytes, chunk: bytes) -> Incoming? {
+  if previous.len() + chunk.len() > 16384 { return null }
+  let buf = previous + chunk
+  var offset = 0
+  var closing = false
+  var reply = b""
+  var reversed: [str] = []
+  var frames = 0
+  while offset < buf.len() {
+    if frames >= 64 { return null }
+    frames += 1
+    match decode_client_frame(buf, offset) {
+      DecodeResult::Incomplete => { break }
+      DecodeResult::ProtocolError => { return null }
+      DecodeResult::Frame(opcode, payload, next_offset) => {
+        offset = next_offset
+        if opcode == 8 {
+          reply = reply + encode_close()
+          closing = true
+          break
+        } else if opcode == 9 {
+          reply = reply + encode_pong(payload)
+        } else if opcode == 1 {
+          if payload.len() > 4096 { return null }
+          let event = payload.try_to_str() else { return null }
+          reversed = [event, ..reversed]
+        } else if opcode != 10 { return null }
+      }
+    }
+  }
+  var events: [str] = []
+  for event in reversed { events = [event, ..events] }
+  let rest = if closing || offset == buf.len() { b"" } else { buf[offset..] }
+  Incoming { rest: rest, events: events, reply: reply, closing: closing }
+}
+
+pub actor Outbox {
+  state queue: [str] = []
+  state byte_count = 0
+  state waiting: ReplyTo<str>? = null
+
+  pub on attach(owner: pid) { owner.monitor(on_owner_down) }
+  on down on_owner_down(_owner: pid, _reason: ExitReason) { self.stop() }
+
+  pub on publish(payload: str) {
+    if payload == "" { return }
+    if payload.byte_len() + byte_count > 32760 || queue.len() >= 16 {
+      self.stop()
+      return
+    }
+    if let waiter = waiting {
+      waiting = null
+      if waiter.reply(payload) { return }
+    }
+    queue = [payload, ..queue]
+    byte_count += payload.byte_len()
+  }
+
+  pub on next_patch -> str {
+    var fifo: [str] = []
+    for item in queue { fifo = [item, ..fifo] }
+    match fifo {
+      [first, ..rest] => {
+        queue = []
+        for item in rest { queue = [item, ..queue] }
+        byte_count -= first.byte_len()
+        return first
+      }
+      [] => {}
+    }
+    let waiter = defer_reply()
+    waiting = waiter
+    waiter
+  }
+}

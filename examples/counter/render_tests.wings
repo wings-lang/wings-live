@@ -1,0 +1,68 @@
+import "@live" { Row, Binding, Html, View, Render, Outbox, mount, region, render, unmount, handle_event, bind_text, bind_attr, keyed }
+
+fn row(id: str) -> Row {
+  Row { id: id, content: Html { raw: f"<li id=\"{id}\">{id}</li>" } }
+}
+
+fn draw(view: View, phase: int) -> Render {
+  let build = |target: str| capture(phase: int) -> [Binding] {
+    let rows = if phase == 0 { [row("a"), row("b"), row("c")] } else { [row("b"), row("d"), row("a"), row("e")] }
+    let value: str? = if phase == 0 { "" } else { null }
+    [keyed(target, rows), bind_attr(target, "hidden", value), bind_text("count", phase.to_str())]
+  }
+  let full = |_id: str| -> Html { Html { raw: "<ul id=\"items\"></ul>" } }
+  render(view, "example", [region(view, "items", [phase.to_str()], build)], false, full)
+}
+
+test "keyed changes preserve identities and batch text and attribute updates" {
+  let start = draw(mount("items"), 0)
+  let result = draw(start.view, 1)
+  let message = json::parse(result.payload) else { fail("invalid frame") }
+  let ops = message.get("ops") else { fail("expected operations") }
+  let names = [for op in [0, 1, 2, 3, 4, 5] => ops.at(op)?.get("op")?.as_str() ?? ""]
+  if names.join(",") != "append,insert,move,remove,remove_attr,text" { fail(result.payload) }
+  if (ops.at(2)?.get("before")?.as_str() ?? "") != "d" { fail("wrong anchor") }
+  let repeat = draw(result.view, 1)
+  repeat.payload == "" && repeat.view.version == 2
+}
+
+test "cached dependencies never evaluate either builder" {
+  let start = draw(mount("items"), 0)
+  let build = |_id: str| -> [Binding] { fail("unexpected dynamic work") }
+  let full = |_id: str| -> Html { fail("unexpected static work") }
+  let cached = region(start.view, "items", ["0"], build)
+  render(start.view, "example", [cached], false, full).payload == ""
+}
+
+test "events require a mounted view, declared name and object params" {
+  let view = mount("items")
+  let raw = "{\"event\":\"save\",\"params\":{}}"
+  let event = handle_event(view, raw, ["save"]) else { fail("missing event") }
+  if handle_event(view, raw, ["other"]) != null { fail("undeclared event") }
+  if handle_event(view, "{\"event\":\"save\",\"params\":1}", ["save"]) != null { fail("bad params") }
+  event.name == "save" && handle_event(unmount(view), raw, ["save"]) == null
+}
+
+actor SlowConsumer {
+  state result: ReplyTo<bool>? = null
+
+  pub on run -> bool {
+    let output = spawn Outbox()
+    output.monitor(closed)
+    output.tell(attach(self))
+    let payload = bytes::fill(17000, 97).try_to_str() else { fail("invalid payload") }
+    output.tell(publish(payload))
+    output.tell(publish(payload))
+    let waiter = defer_reply()
+    result = waiter
+    waiter
+  }
+
+  on down closed(_dead: pid<Outbox>, reason: ExitReason) {
+    let waiter = result else { fail("missing waiter") }
+    let normal = if let ExitReason::Normal = reason { true } else { false }
+    let _ = waiter.reply(normal)
+  }
+}
+
+test "slow outbox stops at the byte bound instead of dropping a delta" { run_actor(SlowConsumer) }

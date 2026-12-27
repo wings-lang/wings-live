@@ -1,0 +1,18 @@
+pub import "./patch" { Row, Binding, Html, bind_text, bind_attr, component, keyed }
+pub import "./render" { View, Render, Region, mount, unmount, region, render }
+pub import "./connection" { Incoming, receive, Outbox }
+
+pub struct LiveEvent {
+  name: str,
+  params: json,
+}
+
+pub fn handle_event(view: View, raw: str, allowed: [str]) -> LiveEvent? {
+  if !view.active || raw.byte_len() > 4096 { return null }
+  let message = json::parse(raw) else { return null }
+  let name = message.get("event")?.as_str() else { return null }
+  if name != "reset" && !allowed.any(|item| item == name) { return null }
+  let params = message.get("params") ?? json::object()
+  if params.kind() != 6 { return null }
+  LiveEvent { name: name, params: params }
+}
