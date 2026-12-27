@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout wings-live
+        uses: actions/checkout@v4
+        with:
+          path: wings-live
+
+      - name: Checkout wings-web
+        uses: actions/checkout@v4
+        with:
+          repository: wings-lang/wings-web
+          path: wings-web
+
+      - name: Checkout wings
+        uses: actions/checkout@v4
+        with:
+          repository: wings-lang/wings
+          path: wings
+
+      - name: Install LLVM 23
+        working-directory: wings
+        run: ./scripts/install_llvm.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wings
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: wings-live/package-lock.json
+
+      - name: Build Wings compiler and runtime
+        working-directory: wings
+        run: cargo build --release --locked -p wings-compiler -p wings-runtime --bins
+
+      - name: Check and test Wings packages
+        working-directory: wings-live
+        run: |
+          export PATH="$GITHUB_WORKSPACE/wings/target/release:$PATH"
+          wings check .
+          wings test examples/counter/render_tests.wings
+          wings test examples/counter/protocol_tests.wings
+
+      - name: Build and test TypeScript client in Chrome
+        working-directory: wings-live
+        run: |
+          npm ci
+          npm test

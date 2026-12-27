@@ -1,11 +1,15 @@
 pub import "./patch" { Html, Row, Binding }
-import "./patch" { operation, snapshot, batch }
+import "./patch" { operation, snapshot_with, batch_with, ack_frame }
 import "./keyed" { diff_rows, check_rows }
+
+pub const DEFAULT_MAX_OPS = 128
+pub const DEFAULT_MAX_SNAPSHOT_BYTES = 65536
 
 pub struct Region {
   id: str,
   dependencies: [str],
   bindings: [Binding],
+  fallback: Html?,
 }
 
 pub struct View {
@@ -14,19 +18,67 @@ pub struct View {
   version: int,
   regions: map<str, Region>,
   active: bool,
+  max_ops: int,
+  max_snapshot_bytes: int,
+  verify_dependencies: bool,
+  renders: int,
+  snapshots: int,
+  diffs: int,
+  noop_renders: int,
+  ops_emitted: int,
+  stream_ops: int,
+  last_payload_bytes: int,
+  oversized_snapshots: int,
 }
 
 pub struct Render {
   view: View,
   payload: str,
+  oversized: bool,
 }
 
 pub fn mount(target: str) -> View {
-  View { target: target, layout: "", version: 0, regions: #{}, active: true }
+  mount_with(target, DEFAULT_MAX_OPS, DEFAULT_MAX_SNAPSHOT_BYTES, false)
+}
+
+pub fn mount_with(target: str, max_ops: int, max_snapshot_bytes: int, verify_dependencies: bool) -> View {
+  let safe_ops = if max_ops <= 0 { DEFAULT_MAX_OPS } else { max_ops }
+  let safe_snap = if max_snapshot_bytes <= 0 { DEFAULT_MAX_SNAPSHOT_BYTES } else { max_snapshot_bytes }
+  View {
+    target: target,
+    layout: "",
+    version: 0,
+    regions: #{},
+    active: true,
+    max_ops: safe_ops,
+    max_snapshot_bytes: safe_snap,
+    verify_dependencies: verify_dependencies,
+    renders: 0,
+    snapshots: 0,
+    diffs: 0,
+    noop_renders: 0,
+    ops_emitted: 0,
+    stream_ops: 0,
+    last_payload_bytes: 0,
+    oversized_snapshots: 0,
+  }
 }
 
 pub fn unmount(view: View) -> View {
   View { active: false, regions: #{}, ..view }
+}
+
+pub fn view_stats(view: View) -> [int] {
+  [
+    view.renders,
+    view.snapshots,
+    view.diffs,
+    view.noop_renders,
+    view.ops_emitted,
+    view.stream_ops,
+    view.last_payload_bytes,
+    view.oversized_snapshots,
+  ]
 }
 
 fn same_inputs(previous: [str], current: [str]) -> bool {
@@ -43,15 +95,63 @@ fn same_inputs(previous: [str], current: [str]) -> bool {
   tail.is_empty()
 }
 
+fn same_rows(a: [Row], b: [Row]) -> bool {
+  var tail = a
+  for row in b {
+    match tail {
+      [head, ..rest] => {
+        if head.id != row.id || head.content.raw != row.content.raw { return false }
+        tail = rest
+      }
+      [] => { return false }
+    }
+  }
+  tail.is_empty()
+}
+
+fn same_bindings(a: [Binding], b: [Binding]) -> bool {
+  var tail = a
+  for item in b {
+    match tail {
+      [head, ..rest] => {
+        if head.kind != item.kind || head.target != item.target || head.name != item.name { return false }
+        if (head.value == null) != (item.value == null) || (head.value ?? "") != (item.value ?? "") { return false }
+        if !same_rows(head.rows, item.rows) { return false }
+        tail = rest
+      }
+      [] => { return false }
+    }
+  }
+  tail.is_empty()
+}
+
 pub fn region(view: View, id: str, dependencies: [str], build: fn(str) -> [Binding]) -> Region {
   if let old = view.regions.get(id) {
-    if same_inputs(old.dependencies, dependencies) { return old }
+    if same_inputs(old.dependencies, dependencies) {
+      if view.verify_dependencies {
+        let probe = build(id)
+        if !same_bindings(old.bindings, probe) {
+          fail(f"live region '{id}' changed output without updating dependencies")
+        }
+      }
+      return old
+    }
   }
   let bindings = build(id)
   for binding in bindings {
     if binding.kind == "list" { check_rows(binding.rows) }
   }
-  Region { id: id, dependencies: dependencies, bindings: bindings }
+  Region { id: id, dependencies: dependencies, bindings: bindings, fallback: null }
+}
+
+pub fn region_with_fallback(view: View, id: str, dependencies: [str], build: fn(str) -> [Binding], fallback: Html?) -> Region {
+  let reg = region(view, id, dependencies, build)
+  Region { fallback: fallback, ..reg }
+}
+
+pub fn section(view: View, id: str, dependencies: [str], build: fn(str) -> [Binding], html: Html) -> Region {
+  let reg = region(view, id, dependencies, build)
+  Region { fallback: html, ..reg }
 }
 
 fn diff_binding(old: Binding, current: Binding, ops: [json]) -> [json] {
@@ -69,36 +169,149 @@ fn diff_binding(old: Binding, current: Binding, ops: [json]) -> [json] {
   [op.set("value", json::str(value)), ..ops]
 }
 
-pub fn render(view: View, layout: str, regions: [Region], force: bool, full: fn(str) -> Html) -> Render {
-  if !view.active { return Render { view: view, payload: "" } }
-  var reset = force || view.version == 0 || view.layout != layout || view.regions.len() != regions.len()
+fn collect_regions(regions: [Region]) -> map<str, Region> {
   var updated: map<str, Region> = #{}
-  var ops: [json] = []
   for next in regions {
     if updated.contains(next.id) { fail("duplicate live region") }
     updated = updated.set(next.id, next)
-    if reset { continue }
-    let prior = view.regions.get(next.id) else { reset = true; continue }
+  }
+  updated
+}
+
+fn diff_all_regions(prior_regions: map<str, Region>, regions: [Region], streams: [json]) -> [json]? {
+  var ops: [json] = []
+  for next in regions {
+    let prior = prior_regions.get(next.id) else { return null }
     if same_inputs(prior.dependencies, next.dependencies) { continue }
+    let ops_before = ops
     var tail = prior.bindings
+    var mismatch = false
     for binding in next.bindings {
       match tail {
         [old, ..rest] => {
           if old.kind != binding.kind || old.name != binding.name || old.target != binding.target {
-            reset = true
+            mismatch = true
             break
           }
           ops = diff_binding(old, binding, ops)
           tail = rest
         }
-        [] => { reset = true; break }
+        [] => { mismatch = true; break }
       }
     }
-    if !tail.is_empty() { reset = true }
+    if !tail.is_empty() { mismatch = true }
+    if mismatch {
+      ops = ops_before
+      if let fb = next.fallback {
+        ops = [operation("replace", next.id).set("html", json::str(fb.raw)), ..ops]
+      } else {
+        return null
+      }
+    }
   }
-  let cached = View { regions: updated, layout: layout, ..view }
-  if !reset && ops.is_empty() { return Render { view: cached, payload: "" } }
+  for sop in streams {
+    ops = [sop, ..ops]
+  }
+  ops
+}
+
+pub fn render(view: View, layout: str, regions: [Region], force: bool, full: fn(str) -> Html) -> Render {
+  render_with(view, layout, regions, force, full, 0, [], [])
+}
+
+pub fn render_sections(
+  view: View,
+  layout: str,
+  sections: [Region],
+  force: bool,
+  wrap: fn(str, [Html]) -> Html,
+  ack_ref: int,
+  commands: [json],
+  streams: [json],
+) -> Render {
+  var rev_htmls: [Html] = []
+  for sec in sections {
+    let part = sec.fallback else { fail(f"section '{sec.id}' missing html") }
+    rev_htmls = [part, ..rev_htmls]
+  }
+  var ordered_htmls: [Html] = []
+  for h in rev_htmls { ordered_htmls = [h, ..ordered_htmls] }
+  let full = |root_id: str| capture(wrap: fn(str, [Html]) -> Html, ordered_htmls: [Html]) -> Html {
+    wrap(root_id, ordered_htmls)
+  }
+  render_with(view, layout, sections, force, full, ack_ref, commands, streams)
+}
+
+pub fn render_with(
+  view: View,
+  layout: str,
+  regions: [Region],
+  force: bool,
+  full: fn(str) -> Html,
+  ack_ref: int,
+  commands: [json],
+  streams: [json],
+) -> Render {
+  if !view.active { return Render { view: view, payload: "", oversized: false } }
+  let updated = collect_regions(regions)
+  var reset = force || view.version == 0 || view.layout != layout || view.regions.len() != regions.len()
+  var ops: [json] = []
+  if !reset {
+    if let diffed = diff_all_regions(view.regions, regions, streams) {
+      ops = diffed
+    } else {
+      reset = true
+    }
+  }
+  if !reset && ops.is_empty() {
+    let payload = if ack_ref > 0 || !commands.is_empty() { ack_frame(ack_ref, commands) } else { "" }
+    return Render {
+      view: View {
+        regions: updated,
+        layout: layout,
+        renders: view.renders + 1,
+        noop_renders: view.noop_renders + 1,
+        last_payload_bytes: payload.byte_len(),
+        ..view
+      },
+      payload: payload,
+      oversized: false,
+    }
+  }
   let version = view.version + 1
-  let payload = if reset || ops.len() > 128 { snapshot(view.target, version, full(view.target)) } else { batch(version, ops) }
-  Render { view: View { version: version, ..cached }, payload: payload }
+  let use_snapshot = reset || ops.len() > view.max_ops
+  let payload = if use_snapshot {
+    snapshot_with(view.target, version, full(view.target), ack_ref, commands)
+  } else {
+    batch_with(version, ops, ack_ref, commands)
+  }
+  let pbytes = payload.byte_len()
+  if use_snapshot && pbytes > view.max_snapshot_bytes {
+    return Render {
+      view: View {
+        renders: view.renders + 1,
+        oversized_snapshots: view.oversized_snapshots + 1,
+        last_payload_bytes: pbytes,
+        ..view
+      },
+      payload: "",
+      oversized: true,
+    }
+  }
+  Render {
+    view: View {
+      regions: updated,
+      layout: layout,
+      version: version,
+      renders: view.renders + 1,
+      snapshots: if use_snapshot { view.snapshots + 1 } else { view.snapshots },
+      diffs: if use_snapshot { view.diffs } else { view.diffs + 1 },
+      ops_emitted: if use_snapshot { view.ops_emitted } else { view.ops_emitted + ops.len() },
+      stream_ops: if use_snapshot { view.stream_ops } else { view.stream_ops + streams.len() },
+      last_payload_bytes: pbytes,
+      ..view
+    },
+    payload: payload,
+    oversized: false,
+  }
 }

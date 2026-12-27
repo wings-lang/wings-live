@@ -1,0 +1,54 @@
+import "@live" {
+  Outbox, mount, unmount, handle_event, handle_event_with,
+  DEFAULT_MAX_READ_BUF, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_FRAMES,
+  receive_with, ping_frame,
+}
+
+test "events require a mounted view, declared name, object params and optional ref" {
+  let view = mount("items")
+  let raw = "{\"event\":\"save\",\"params\":{},\"ref\":42}"
+  let event = handle_event(view, raw, ["save"]) else { fail("missing event") }
+  if event.ack_ref != 42 { fail("expected ack_ref 42") }
+  if handle_event(view, raw, ["other"]) != null { fail("undeclared event") }
+  if handle_event(view, "{\"event\":\"save\",\"params\":1}", ["save"]) != null { fail("bad params") }
+  if handle_event(view, "{\"event\":\"save\",\"params\":{},\"ref\":-1}", ["save"]) != null { fail("negative ref") }
+  if handle_event_with(view, raw, ["save"], 10) != null { fail("max_bytes not enforced") }
+  event.name == "save" && handle_event(unmount(view), raw, ["save"]) == null
+}
+
+test "websocket fragmentation and application heartbeat" {
+  let f1 = <<1:u8, 137:u8, 0:u8, 0:u8, 0:u8, 0:u8>> + b"{\"op\":\"pi"
+  let f2 = <<128:u8, 132:u8, 0:u8, 0:u8, 0:u8, 0:u8>> + b"ng\"}"
+  let inc1 = receive_with(b"", b"", false, f1, DEFAULT_MAX_READ_BUF, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_FRAMES) else { fail("frag1 failed") }
+  if !inc1.frag_active || !inc1.events.is_empty() { fail("frag1 state") }
+  let inc2 = receive_with(inc1.rest, inc1.frag_buf, inc1.frag_active, f2, DEFAULT_MAX_READ_BUF, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_FRAMES) else { fail("frag2 failed") }
+  if inc2.frag_active || inc2.reply.len() == 0 { fail("expected pong reply") }
+  let ping = ping_frame()
+  let rejected = receive_with(b"", b"", false, f1, 1024, 4, 8)
+  ping.at(0) == 137 && rejected == null
+}
+
+actor SlowConsumer {
+  state result: ReplyTo<bool>? = null
+
+  pub on run -> bool {
+    let output = spawn Outbox()
+    output.monitor(closed)
+    output.tell(attach(self))
+    output.tell(configure(4, 1000))
+    let payload = bytes::fill(600, 97).try_to_str() else { fail("invalid payload") }
+    output.tell(publish(payload))
+    output.tell(publish(payload))
+    let waiter = defer_reply()
+    result = waiter
+    waiter
+  }
+
+  on down closed(_dead: pid<Outbox>, reason: ExitReason) {
+    let waiter = result else { fail("missing waiter") }
+    let normal = if let ExitReason::Normal = reason { true } else { false }
+    let _ = waiter.reply(normal)
+  }
+}
+
+test "configurable outbox stops at the configured byte bound" { run_actor(SlowConsumer) }
